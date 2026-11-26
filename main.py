@@ -2691,7 +2691,7 @@ async def production_console(
 
 
 def stage_access_code(stage_code):
-    return "mes.pointing.stage." + str(stage_code).strip().upper()
+    return "mes.pointing.stage." + erp_service._token(stage_code).lower().replace("/", "_")
 
 
 def can_point_stage(user, stage_code):
