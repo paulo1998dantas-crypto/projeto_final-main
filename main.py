@@ -499,13 +499,25 @@ def is_pointing_profile(user):
     return "APONTAMENTO" in user_roles(user)
 
 
+def can_open_mes_dashboard(user):
+    """Dashboard access from permissions beyond the pointing profile."""
+    return has_permission(user, authz.MES_DASHBOARD_READ) and any(
+        has_permission(user, permission)
+        for permission in (
+            authz.MES_CONTROL_EXPORT_READ, authz.MES_EXPORTS_READ,
+            authz.MES_WORK_ORDERS_MANAGE, authz.MES_QUALITY_READ,
+            authz.MES_USERS_MANAGE,
+        )
+    )
+
+
 def is_production_only(user):
-    """The pointing role selects the sector flow; ADMIN keeps its full view."""
+    """Decide the default view independently of the stage allowlist."""
     return bool(
         not getattr(user, "is_admin", False)
         and (
-            is_pointing_profile(user)
-            or (is_production_profile(user)
+            (is_pointing_profile(user) and not can_open_mes_dashboard(user))
+            or (not is_pointing_profile(user) and is_production_profile(user)
                 and not has_permission(user, authz.MES_WORK_ORDERS_MANAGE))
         )
     )
@@ -518,6 +530,12 @@ def can_access_production_console(user):
         and has_permission(user, authz.MES_DASHBOARD_READ)
         and has_permission(user, authz.MES_STAGE_WRITE)
     )
+
+
+templates.env.globals.update(
+    show_pointing_link=lambda user: is_pointing_profile(user) and can_access_production_console(user),
+    can_open_mes_dashboard=can_open_mes_dashboard,
+)
 
 
 def format_elapsed_seconds(value):
@@ -1756,7 +1774,7 @@ async def salvar(request: Request, data: dict = Body(...), db: Session = Depends
         return JSONResponse({"status": "erro", "detail": "Login necessário"}, status_code=401)
     if not has_permission(current_user, authz.MES_STAGE_WRITE):
         return permission_denied(api=True)
-    if is_pointing_profile(current_user) and is_production_only(current_user):
+    if is_pointing_profile(current_user) and not current_user.is_admin:
         return permission_denied(api=True)
     if not legacy_operational_schema_available():
         return legacy_disabled_response()
@@ -1918,6 +1936,8 @@ async def atualizar_banco(request: Request, data: dict = Body(...), db: Session 
     if not has_permission(current_user, authz.MES_STAGE_WRITE):
         return permission_denied(api=True)
     if is_pointing_profile(current_user) and is_production_only(current_user):
+        return permission_denied(api=True)
+    if not can_point_stage(current_user, "BCO"):
         return permission_denied(api=True)
     if not legacy_operational_schema_available():
         return legacy_disabled_response()
@@ -2588,6 +2608,8 @@ async def erp_vehicle_entry_stage(
         return JSONResponse({"ok": False, "error": "Login necessario."}, status_code=401)
     if not has_permission(user, authz.MES_STAGE_WRITE):
         return permission_denied(api=True)
+    if not can_point_stage(user, stage_code):
+        return permission_denied(api=True)
     if is_pointing_profile(user) and is_production_only(user):
         return permission_denied(api=True)
     if data.get("expected_status") in (None, ""):
@@ -2673,7 +2695,7 @@ async def production_console(
 
 
 def can_point_stage(user, stage_code):
-    if not (is_pointing_profile(user) and is_production_only(user)):
+    if not is_pointing_profile(user) or getattr(user, "is_admin", False):
         return True
     if not has_permission(user, "mes.pointing.matrix.configured"):
         return True
@@ -2750,6 +2772,8 @@ async def production_stages(
         return RedirectResponse(url="/producao", status_code=303)
     except ValueError as exc:
         return HTMLResponse(str(exc), status_code=404)
+    for stage in detail["stages"]:
+        stage["pointing_allowed"] = can_point_stage(user, stage["stage_code"])
     return templates.TemplateResponse(request, "producao_etapas.html", {
         "request": request,
         "current_user": user,
@@ -2766,6 +2790,7 @@ async def production_stage_screen(
     target_kind: str,
     target_id: str,
     stage_code: str = Query(...),
+    modo: str = Query(""),
     db: Session = Depends(database.get_db),
 ):
     if not erp_feature_enabled():
@@ -2802,7 +2827,7 @@ async def production_stage_screen(
     if not stage.get("can_point"):
         return HTMLResponse("Esta etapa não é aplicável.", status_code=409)
     return templates.TemplateResponse(request, (
-        "producao_operador.html" if is_pointing_profile(user) and is_production_only(user)
+        "producao_operador.html" if is_pointing_profile(user) and (modo == "operador" or is_production_only(user))
         else "producao_apontamento.html"
     ), {
         "request": request,
@@ -2833,7 +2858,8 @@ async def production_stage_command(
     stage_code = str(data.get("stage_code") or "").strip()
     if not stage_code:
         return JSONResponse({"ok": False, "error": "Etapa não informada."}, status_code=400)
-    if is_pointing_profile(user) and is_production_only(user) and str(data.get("action") or "").upper() == "SALVAR_TEMPOS":
+    if (is_pointing_profile(user) and not has_permission(user, authz.MES_WORK_ORDERS_MANAGE)
+            and str(data.get("action") or "").upper() == "SALVAR_TEMPOS"):
         return permission_denied(api=True)
     if not can_point_stage(user, stage_code):
         return permission_denied(api=True)
@@ -3056,6 +3082,8 @@ async def erp_stage(work_id: str, stage_code: str, request: Request, data: dict 
     # protegidas por MES_WORK_ORDERS_MANAGE em suas rotas específicas.
     if not has_permission(user, authz.MES_STAGE_WRITE):
         return permission_denied(api=True)
+    if not can_point_stage(user, stage_code):
+        return permission_denied(api=True)
     if is_pointing_profile(user) and is_production_only(user):
         return permission_denied(api=True)
     if (
@@ -3089,6 +3117,8 @@ async def erp_stage_details(
     if not user:
         return JSONResponse({"ok": False, "error": "Login necessario."}, status_code=401)
     if not has_permission(user, authz.MES_STAGE_WRITE):
+        return permission_denied(api=True)
+    if not can_point_stage(user, stage_code):
         return permission_denied(api=True)
     if is_pointing_profile(user) and is_production_only(user):
         return permission_denied(api=True)

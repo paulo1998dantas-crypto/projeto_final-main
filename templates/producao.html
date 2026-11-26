@@ -24,7 +24,7 @@
     {% if cards %}
     <div class="cards">
       {% for card in cards %}
-      <a class="card {{ 'entry' if card.target_kind == 'entry' else '' }}" href="/producao/{{ card.target_kind }}/{{ card.target_id }}{% if selected_sector %}/apontar?stage_code={{ selected_sector|urlencode }}{% endif %}">
+      <a class="card {{ 'entry' if card.target_kind == 'entry' else '' }}" href="/producao/{{ card.target_kind }}/{{ card.target_id }}{% if selected_sector %}/apontar?stage_code={{ selected_sector|urlencode }}&amp;modo=operador{% endif %}">
         <div class="card-head"><h2>ITEM {{ card.item_number }}{% if card.numero_os %} · O.S. {{ card.numero_os }}{% endif %}</h2><span class="badge">{{ card.target_status }}</span></div>
         <div class="chassi">{{ (card.chassi or 'CHASSI NÃO INFORMADO')[-8:] }}</div>
         <div class="vehicle">{{ card.vehicle_name }}</div>

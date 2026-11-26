@@ -26,6 +26,37 @@ class ApontamentoProfileTests(unittest.TestCase):
         self.assertTrue(main.can_access_production_console(user))
         self.assertFalse(user.can(authz.MES_WORK_ORDERS_MANAGE))
 
+    def test_pcp_with_apontamento_can_open_dashboard_but_cannot_bypass_matrix(self):
+        import asyncio
+
+        permissions = authz._default_permissions({"PCP", "APONTAMENTO"}) | {
+            "mes.pointing.matrix.configured", "mes.pointing.stage.eletrica",
+        }
+        user = authz.Principal(
+            id=10, nome="Operador", username="operador", active=True,
+            auth_version=1, roles=frozenset({"PCP", "APONTAMENTO"}),
+            permissions=permissions,
+        )
+        self.assertFalse(main.is_production_only(user))
+        self.assertTrue(main.can_point_stage(user, "ELÉTRICA"))
+        with patch.object(main, "require_login", return_value=user), patch.object(
+            main, "erp_feature_enabled", return_value=True
+        ), patch.object(main.database.engine, "begin") as begin:
+            for route, kwargs in (
+                (main.erp_stage, {"work_id": "work"}),
+                (main.erp_stage_details, {"work_id": "work"}),
+                (main.erp_vehicle_entry_stage, {"entry_id": "entry"}),
+            ):
+                response = asyncio.run(route(
+                    stage_code="BCO", request=Mock(), data={}, db=Mock(), **kwargs
+                ))
+                self.assertEqual(response.status_code, 403)
+            response = asyncio.run(main.production_stage_command(
+                "work", "work", Mock(), {"stage_code": "BCO", "action": "INICIAR"}, Mock()
+            ))
+            self.assertEqual(response.status_code, 403)
+            begin.assert_not_called()
+
     def test_sector_catalog_is_the_mes_stage_catalog(self):
         sectors = [code for code, _, _ in erp_service.STAGES]
         self.assertIn("A/C", sectors)
