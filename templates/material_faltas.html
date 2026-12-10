@@ -54,7 +54,7 @@ function renderBankNotes(){const el=document.getElementById('bank-notes');el.cla
 async function fetchShortageReport() {
   let response;
   try {
-    response = await fetch('/api/erp/material-shortages', {
+    response = await fetch('/api/erp/material-shortages?compact=true', {
       cache: 'no-store',
       headers: {Accept: 'application/json'},
     });

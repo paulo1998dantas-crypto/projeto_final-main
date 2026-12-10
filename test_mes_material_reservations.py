@@ -174,6 +174,7 @@ class MaterialReservationTests(unittest.TestCase):
 
         with self.engine.connect() as conn:
             result = erp_service.material_shortage_report(conn)
+            compact = erp_service.material_shortage_report(conn, compact=True)
 
         self.assertEqual(1, result['wip_count'])
         self.assertEqual(1, result['chassi_count'])
@@ -181,6 +182,9 @@ class MaterialReservationTests(unittest.TestCase):
         self.assertEqual('9TESTCHASSI000001', result['rows'][0]['chassi'])
         self.assertEqual('4100', result['rows'][0]['numero_os'])
         self.assertEqual('2026-11-05', result['rows'][0]['data_entrega'])
+        self.assertEqual(result['shortage_lines'], compact['shortage_lines'])
+        self.assertEqual(result['rows'][0]['faltante'], compact['rows'][0]['faltante'])
+        self.assertEqual(compact['rows'], compact['chassis'][0]['items'])
 
     def test_partial_own_commitment_only_reserves_residual(self):
         prior = self.add_order(1, amount=3)

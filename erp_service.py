@@ -248,7 +248,8 @@ def _material_cockpit_prior_demand(document, children, canonical_code, compositi
 
 def _material_cockpit_sequence_reservations(prior_orders, children, requested_codes,
                                            coverage_by_work, free_by_code, context,
-                                           canonical_code=None, composition_filter=None, demand_cache=None):
+                                           canonical_code=None, composition_filter=None, demand_cache=None,
+                                           include_allocations=True):
     """Allocate only remaining demand, limited by stock actually free now."""
     remaining = {sku: max(amount, Decimal("0")) for sku, amount in free_by_code.items()}
     reserved = defaultdict(lambda: Decimal("0"))
@@ -283,12 +284,13 @@ def _material_cockpit_sequence_reservations(prior_orders, children, requested_co
             remaining[sku] = remaining.get(sku, Decimal("0")) - amount
             reserved[sku] += amount
             previous_demand[sku] += residual
-            allocation[sku].append({
-                "work_order_id": str(prior["id"]), "numero_os": prior["numero_os"],
-                "sequencia": prior["sequencia"],
-                "necessidade_residual": _material_cockpit_number(residual),
-                "quantidade_reservada": _material_cockpit_number(amount),
-            })
+            if include_allocations:
+                allocation[sku].append({
+                    "work_order_id": prior_id, "numero_os": prior["numero_os"],
+                    "sequencia": prior["sequencia"],
+                    "necessidade_residual": _material_cockpit_number(residual),
+                    "quantidade_reservada": _material_cockpit_number(amount),
+                })
     return reserved, previous_demand, allocation
 
 
@@ -465,7 +467,8 @@ def _material_cockpit_incoming(conn):
     """)).mappings())
 
 
-def work_order_material_cockpit(conn, work_id, sku_equivalences=None, *, shared=None):
+def work_order_material_cockpit(conn, work_id, sku_equivalences=None, *,
+                                shared=None, include_details=True):
     """Return a read-only material cockpit for one O.S.
 
     The composition remains the source selected in Suprimentos.  Availability
@@ -687,6 +690,7 @@ def work_order_material_cockpit(conn, work_id, sku_equivalences=None, *, shared=
         canonical_code=canonical_code,
         composition_filter=composition_filter,
         demand_cache=shared.setdefault("prior_demand", {}) if shared is not None else None,
+        include_allocations=include_details,
     )
 
     incoming_by_code = defaultdict(list)
@@ -816,7 +820,7 @@ def work_order_material_cockpit(conn, work_id, sku_equivalences=None, *, shared=
             "faltante": _material_cockpit_number(shortage),
             "em_chegada": _material_cockpit_number(incoming),
             "previsao_chegada": forecast,
-            "previsoes": arrivals,
+            "previsoes": arrivals if include_details else [],
             "status": status,
             "status_label": status_label,
             "ativo": bool(sku_row.get("active")) if sku_row else False,
@@ -853,7 +857,7 @@ def work_order_material_cockpit(conn, work_id, sku_equivalences=None, *, shared=
     }
 
 
-def material_shortage_report(conn):
+def material_shortage_report(conn, *, compact=False):
     """Build a live, read-only shortage view from the official O.S. cockpit.
 
     Each card is evaluated by ``work_order_material_cockpit`` so the report
@@ -892,7 +896,9 @@ def material_shortage_report(conn):
     incomplete = {}
     shared = {}
     for order in orders:
-        cockpit = work_order_material_cockpit(conn, order["work_order_id"], shared=shared)
+        cockpit = work_order_material_cockpit(
+            conn, order["work_order_id"], shared=shared, include_details=not compact,
+        )
         sequence = cockpit.get("reserva_sequencia") or {}
         for missing_order in sequence.get("ordens_sem_composicao") or []:
             key = str(missing_order.get("work_order_id") or missing_order.get("numero_os") or "")
@@ -903,6 +909,9 @@ def material_shortage_report(conn):
 
         order_rows = []
         for item in cockpit.get("items") or []:
+            has_shortage = _material_cockpit_quantity(item.get("faltante")) > 0
+            if compact and not has_shortage:
+                continue
             result = {
                 **item,
                 "work_order_id": str(order["work_order_id"]),
@@ -920,7 +929,7 @@ def material_shortage_report(conn):
                 "documento_encontrado": bool(cockpit.get("documento_encontrado")),
             }
             order_rows.append(result)
-            if _material_cockpit_quantity(item.get("faltante")) > 0:
+            if has_shortage:
                 rows.append(result)
         chassis.append({
             "chassi": order.get("chassi") or "",
