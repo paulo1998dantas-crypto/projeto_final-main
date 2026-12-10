@@ -2932,7 +2932,7 @@ async def erp_material_shortage_report_screen(request: Request, db: Session = De
 
 
 @app.get("/api/erp/material-shortages")
-async def erp_material_shortage_report_api(request: Request, db: Session = Depends(database.get_db)):
+def erp_material_shortage_report_api(request: Request, db: Session = Depends(database.get_db)):
     if not erp_feature_enabled():
         return erp_disabled_response()
     user = require_login(request, db)
@@ -2942,7 +2942,8 @@ async def erp_material_shortage_report_api(request: Request, db: Session = Depen
         return permission_denied(api=True)
     try:
         with database.engine.connect() as conn:
-            return {"ok": True, **erp_service.material_shortage_report(conn)}
+            report = erp_service.material_shortage_report(conn)
+        return JSONResponse(jsonable_encoder({"ok": True, **report}))
     except Exception:
         logger.exception("Falha ao calcular relatório de faltas de materiais do MES")
         return JSONResponse({
