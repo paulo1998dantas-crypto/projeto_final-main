@@ -153,16 +153,11 @@ def _material_cockpit_composition(document):
     ]
 
 
-def _material_cockpit_sequence_context(conn, work_id):
-    """Read the same unfiltered WIP order as active_cards; never recalculate it."""
-    context = {"disponivel": False, "aplicavel": False, "completa": False,
-               "posicao": None, "sequencia": None, "ordens_anteriores": 0,
-               "ordens_sem_composicao": []}
+def _material_cockpit_queue(conn):
     schema = inspect(conn)
     if not schema.has_table("erp_work_order_sequences") or not schema.has_table("erp_vehicle_entries"):
-        context["aviso"] = "Sequenciamento indisponível; exibido apenas o saldo global."
-        return context, []
-    queue = list(conn.execute(text("""
+        return None
+    return list(conn.execute(text("""
         select w.id,w.numero_os,seq.sequencia
           from erp_work_orders w
           join erp_vehicle_entries e on e.id=w.vehicle_entry_id
@@ -171,17 +166,10 @@ def _material_cockpit_sequence_context(conn, work_id):
            and coalesce(w.technical_status,'ABERTA') <> 'CONCLUIDA'
          order by seq.sequencia nulls last,w.data_comercial_prevista nulls last,e.item_number,w.id
     """)).mappings())
-    context.update(disponivel=True, completa=True)
-    position = next((index for index, row in enumerate(queue)
-                     if erp_stock_closure.same_uuid(row["id"], work_id)), None)
-    if position is None:
-        context["aviso"] = "O.S. fora do WIP de materiais; reserva de planejamento não se aplica."
-        return context, []
-    context.update(aplicavel=True, posicao=position + 1,
-                   sequencia=queue[position]["sequencia"], ordens_anteriores=position)
-    if not position:
-        return context, []
-    ids = {f"prior_{i}": row["id"] for i, row in enumerate(queue[:position])}
+
+
+def _material_cockpit_prior_documents(conn, orders):
+    ids = {f"prior_{i}": row["id"] for i, row in enumerate(orders)}
     placeholders = ",".join(f":{name}" for name in ids)
     # One document per UUID, preserving the direct-link-first/latest-revision
     # rule used for this card. Empty/cancelled documents remain visible gaps.
@@ -201,48 +189,94 @@ def _material_cockpit_sequence_context(conn, work_id):
              where w.id in ({placeholders})
         ) ranked where document_rank=1
     """), ids).mappings())
-    documents_by_work = {erp_stock_closure.code(row["material_work_id"]): dict(row)
+    return {erp_stock_closure.code(row["material_work_id"]): dict(row)
                          for row in documents}
+
+
+def _material_cockpit_sequence_context(conn, work_id, shared=None):
+    """Read the same unfiltered WIP order as active_cards; never recalculate it."""
+    context = {"disponivel": False, "aplicavel": False, "completa": False,
+               "posicao": None, "sequencia": None, "ordens_anteriores": 0,
+               "ordens_sem_composicao": []}
+    if shared is None:
+        queue = _material_cockpit_queue(conn)
+    else:
+        if "queue" not in shared:
+            shared["queue"] = _material_cockpit_queue(conn)
+        queue = shared["queue"]
+    if queue is None:
+        context["aviso"] = "Sequenciamento indisponível; exibido apenas o saldo global."
+        return context, []
+    context.update(disponivel=True, completa=True)
+    position = next((index for index, row in enumerate(queue)
+                     if erp_stock_closure.same_uuid(row["id"], work_id)), None)
+    if position is None:
+        context["aviso"] = "O.S. fora do WIP de materiais; reserva de planejamento não se aplica."
+        return context, []
+    context.update(aplicavel=True, posicao=position + 1,
+                   sequencia=queue[position]["sequencia"], ordens_anteriores=position)
+    if not position:
+        return context, []
+    if shared is None:
+        documents_by_work = _material_cockpit_prior_documents(conn, queue[:position])
+    else:
+        if "documents" not in shared:
+            shared["documents"] = _material_cockpit_prior_documents(conn, queue)
+        documents_by_work = shared["documents"]
     return context, [
         {**dict(row), "document": documents_by_work.get(erp_stock_closure.code(row["id"]))}
         for row in queue[:position]
     ]
 
 
+def _material_cockpit_prior_demand(document, children, canonical_code, composition_filter):
+    if not document or not document.get("id") or _token(document.get("status")) == "CANCELADO":
+        raise ValueError("Documento ausente ou cancelado")
+    composition = _material_cockpit_composition(document)
+    if composition_filter:
+        composition = composition_filter(composition)
+    if not composition:
+        raise ValueError("Composição vazia")
+    raw_demand = erp_stock_closure._normalize_required_composition(composition, children)
+    if not raw_demand:
+        raise ValueError("Composição sem quantidades válidas")
+    demand = defaultdict(lambda: Decimal("0"))
+    for code, amount in raw_demand.items():
+        demand[canonical_code(code)] += amount
+    return demand
+
+
 def _material_cockpit_sequence_reservations(prior_orders, children, requested_codes,
                                            coverage_by_work, free_by_code, context,
-                                           canonical_code=None, composition_filter=None):
+                                           canonical_code=None, composition_filter=None, demand_cache=None):
     """Allocate only remaining demand, limited by stock actually free now."""
     remaining = {sku: max(amount, Decimal("0")) for sku, amount in free_by_code.items()}
     reserved = defaultdict(lambda: Decimal("0"))
     previous_demand = defaultdict(lambda: Decimal("0"))
     allocation = defaultdict(list)
+    canonical_code = canonical_code or (lambda value: value)
+    requested_codes = set(requested_codes)
+    if demand_cache is None:
+        demand_cache = {}
     for prior in prior_orders:
-        document = prior.get("document")
-        try:
-            if not document or not document.get("id") or _token(document.get("status")) == "CANCELADO":
-                raise ValueError("Documento ausente ou cancelado")
-            composition = _material_cockpit_composition(document)
-            if composition_filter:
-                composition = composition_filter(composition)
-            if not composition:
-                raise ValueError("Composição vazia")
-            raw_demand = erp_stock_closure._normalize_required_composition(composition, children)
-            if not raw_demand:
-                raise ValueError("Composição sem quantidades válidas")
-            canonical_code = canonical_code or (lambda value: value)
-            demand = defaultdict(lambda: Decimal("0"))
-            for code, amount in raw_demand.items():
-                demand[canonical_code(code)] += amount
-        except ValueError:
+        prior_id = str(prior["id"])
+        if prior_id not in demand_cache:
+            try:
+                demand_cache[prior_id] = _material_cockpit_prior_demand(
+                    prior.get("document"), children, canonical_code, composition_filter,
+                )
+            except ValueError:
+                demand_cache[prior_id] = None
+        demand = demand_cache[prior_id]
+        if demand is None:
             context["completa"] = False
             context["ordens_sem_composicao"].append({
-                "work_order_id": str(prior["id"]), "numero_os": prior["numero_os"],
+                "work_order_id": prior_id, "numero_os": prior["numero_os"],
             })
             continue
         covered = coverage_by_work.get(erp_stock_closure.code(prior["id"]), {})
-        for sku in requested_codes:
-            residual = max(demand.get(sku, Decimal("0")) - covered.get(sku, Decimal("0")), Decimal("0"))
+        for sku in requested_codes.intersection(demand):
+            residual = max(demand[sku] - covered.get(sku, Decimal("0")), Decimal("0"))
             if residual <= 0:
                 continue
             amount = min(residual, remaining.get(sku, Decimal("0")))
@@ -365,7 +399,73 @@ def _material_cockpit_bank_equivalences(conn):
     return equivalences, outcomes
 
 
-def work_order_material_cockpit(conn, work_id, sku_equivalences=None):
+def _material_cockpit_catalog(conn):
+    sku_columns = {column["name"] for column in inspect(conn).get_columns("skus")}
+    optional_sku_columns = [name for name in ("grupo", "categoria") if name in sku_columns]
+    optional_sku_select = ",".join(f"s.{name}" for name in optional_sku_columns)
+    if optional_sku_select:
+        optional_sku_select = "," + optional_sku_select
+    sku_rows = [dict(row) for row in conn.execute(text(f"""
+        select s.id,s.sku,s.descricao,s.unidade,s.active{optional_sku_select},
+               coalesce(b.saldo_atual,0) as saldo_atual
+          from skus s
+          left join stock_balances b on b.sku_id=s.id
+    """)).mappings()]
+    sku_by_code = {
+        erp_stock_closure.code(row.get("sku")): row
+        for row in sku_rows
+        if erp_stock_closure.code(row.get("sku"))
+    }
+    sku_by_id = {row["id"]: row for row in sku_rows}
+    children = defaultdict(list)
+    for row in conn.execute(text("""
+        select parent.sku as parent_sku,component.sku as component_sku,
+               bom.quantidade
+          from bom_components bom
+          join skus parent on parent.id=bom.item_sku_id
+          join skus component on component.id=bom.component_sku_id
+    """)).mappings():
+        parent = erp_stock_closure.code(row.get("parent_sku"))
+        component = erp_stock_closure.code(row.get("component_sku"))
+        amount = _material_cockpit_quantity(row.get("quantidade"))
+        if parent and component and amount > 0:
+            children[parent].append((component, amount))
+
+    # A bank is a supplied product in the material cockpit. Its BOM describes
+    # internal upholstery/structure (fabric, foam, frame, etc.), rather than
+    # separate materials the production team should pick for the vehicle.
+    # Keep the original BOM for identifying those expanded rows, then treat
+    # each bank SKU as an atomic cockpit item for demand and availability.
+    bank_codes = set()
+    for sku_code, sku_row in sku_by_code.items():
+        description = str(sku_row.get("descricao") or "").strip().upper()
+        # The category "20 - BANCOS" also includes CJ bank kits. Those kits
+        # must still expand into individual supplied banks, never hide them.
+        if description.startswith(("BCO ", "BANCO ")):
+            bank_codes.add(sku_code)
+
+    return sku_by_code, sku_by_id, children, bank_codes
+
+
+def _material_cockpit_incoming(conn):
+    return list(conn.execute(text("""
+        select l.sku_id,l.sku_codigo,l.quantidade_pedida,l.quantidade_recebida,
+               l.data_necessidade as linha_data_necessidade,
+               o.data_necessidade as pedido_data_necessidade,
+               o.numero_oc,o.fornecedor_nome,o.status as pedido_status,
+               l.status as linha_status,o.work_order_id as pedido_work_order_id,
+               l.work_order_id as linha_work_order_id,
+               o.vehicle_entry_id as pedido_vehicle_entry_id
+          from erp_purchase_order_lines l
+          join erp_purchase_orders o on o.id=l.purchase_order_id
+         where coalesce(o.status,'') in ('EMITIDA','PARCIALMENTE_RECEBIDA')
+           and coalesce(o.technical_status,'ABERTA') <> 'CONCLUIDA'
+           and coalesce(l.status,'') in ('PENDENTE','PARCIALMENTE_RECEBIDA')
+           and l.quantidade_pedida > coalesce(l.quantidade_recebida,0)
+    """)).mappings())
+
+
+def work_order_material_cockpit(conn, work_id, sku_equivalences=None, *, shared=None):
     """Return a read-only material cockpit for one O.S.
 
     The composition remains the source selected in Suprimentos.  Availability
@@ -416,51 +516,13 @@ def work_order_material_cockpit(conn, work_id, sku_equivalences=None):
         if sku:
             normalized_composition.append({**row, "codigo": sku})
 
-    sku_columns = {column["name"] for column in inspect(conn).get_columns("skus")}
-    optional_sku_columns = [name for name in ("grupo", "categoria") if name in sku_columns]
-    optional_sku_select = ",".join(f"s.{name}" for name in optional_sku_columns)
-    if optional_sku_select:
-        optional_sku_select = "," + optional_sku_select
-    sku_rows = [dict(row) for row in conn.execute(text(f"""
-        select s.id,s.sku,s.descricao,s.unidade,s.active{optional_sku_select},
-               coalesce(b.saldo_atual,0) as saldo_atual
-          from skus s
-          left join stock_balances b on b.sku_id=s.id
-    """)).mappings()]
-    sku_by_code = {
-        erp_stock_closure.code(row.get("sku")): row
-        for row in sku_rows
-        if erp_stock_closure.code(row.get("sku"))
-    }
-    sku_by_id = {row["id"]: row for row in sku_rows}
-    children = defaultdict(list)
-    for row in conn.execute(text("""
-        select parent.sku as parent_sku,component.sku as component_sku,
-               bom.quantidade
-          from bom_components bom
-          join skus parent on parent.id=bom.item_sku_id
-          join skus component on component.id=bom.component_sku_id
-    """)).mappings():
-        parent = erp_stock_closure.code(row.get("parent_sku"))
-        component = erp_stock_closure.code(row.get("component_sku"))
-        amount = _material_cockpit_quantity(row.get("quantidade"))
-        if parent and component and amount > 0:
-            children[parent].append((component, amount))
-
-    # A bank is a supplied product in the material cockpit. Its BOM describes
-    # internal upholstery/structure (fabric, foam, frame, etc.), rather than
-    # separate materials the production team should pick for the vehicle.
-    # Keep the original BOM for identifying those expanded rows, then treat
-    # each bank SKU as an atomic cockpit item for demand and availability.
-    bank_codes = set()
-    for sku_code, sku_row in sku_by_code.items():
-        description = str(sku_row.get("descricao") or "").strip().upper()
-        # The category "20 - BANCOS" also includes CJ bank kits. Those kits
-        # must still expand into individual supplied banks, never hide them.
-        if description.startswith(("BCO ", "BANCO ")):
-            bank_codes.add(sku_code)
-
-    bom_children = children
+    if shared is None:
+        catalog = _material_cockpit_catalog(conn)
+    else:
+        if "catalog" not in shared:
+            shared["catalog"] = _material_cockpit_catalog(conn)
+        catalog = shared["catalog"]
+    sku_by_code, sku_by_id, bom_children, bank_codes = catalog
     composition_filter = lambda rows: _material_cockpit_bank_composition(
         rows, bom_children, bank_codes,
     )
@@ -483,8 +545,7 @@ def work_order_material_cockpit(conn, work_id, sku_equivalences=None):
     # A commitment can be on a BOM parent instead of the leaf material shown
     # in the cockpit. Include every BOM ancestor that covers a requested leaf.
     aliases_by_code = defaultdict(set)
-    for row in sku_rows:
-        source_code = erp_stock_closure.code(row.get("sku"))
+    for source_code in sku_by_code:
         aliases_by_code[canonical_code(source_code)].add(source_code)
     coverage_codes = set(requested_codes)
     for code in requested_codes:
@@ -616,7 +677,7 @@ def work_order_material_cockpit(conn, work_id, sku_equivalences=None):
                 coverage_by_work[erp_stock_closure.code(work_ref)][canonical_leaf] += amount
                 direct_baixa_by_work[erp_stock_closure.code(work_ref)][canonical_leaf] += amount
 
-    sequence_context, prior_orders = _material_cockpit_sequence_context(conn, work_id)
+    sequence_context, prior_orders = _material_cockpit_sequence_context(conn, work_id, shared)
     free_by_code = {
         sku: max(physical_by_code.get(sku, Decimal("0")) - pending_by_code.get(sku, Decimal("0")), Decimal("0"))
         for sku in requested_codes
@@ -625,24 +686,16 @@ def work_order_material_cockpit(conn, work_id, sku_equivalences=None):
         prior_orders, children, requested_codes, coverage_by_work, free_by_code, sequence_context,
         canonical_code=canonical_code,
         composition_filter=composition_filter,
+        demand_cache=shared.setdefault("prior_demand", {}) if shared is not None else None,
     )
 
     incoming_by_code = defaultdict(list)
-    incoming_rows = conn.execute(text("""
-        select l.sku_id,l.sku_codigo,l.quantidade_pedida,l.quantidade_recebida,
-               l.data_necessidade as linha_data_necessidade,
-               o.data_necessidade as pedido_data_necessidade,
-               o.numero_oc,o.fornecedor_nome,o.status as pedido_status,
-               l.status as linha_status,o.work_order_id as pedido_work_order_id,
-               l.work_order_id as linha_work_order_id,
-               o.vehicle_entry_id as pedido_vehicle_entry_id
-          from erp_purchase_order_lines l
-          join erp_purchase_orders o on o.id=l.purchase_order_id
-         where coalesce(o.status,'') in ('EMITIDA','PARCIALMENTE_RECEBIDA')
-           and coalesce(o.technical_status,'ABERTA') <> 'CONCLUIDA'
-           and coalesce(l.status,'') in ('PENDENTE','PARCIALMENTE_RECEBIDA')
-           and l.quantidade_pedida > coalesce(l.quantidade_recebida,0)
-    """)).mappings()
+    if shared is None:
+        incoming_rows = _material_cockpit_incoming(conn)
+    else:
+        if "incoming" not in shared:
+            shared["incoming"] = _material_cockpit_incoming(conn)
+        incoming_rows = shared["incoming"]
     for row in incoming_rows:
         pending = max(
             _material_cockpit_quantity(row.get("quantidade_pedida"))
@@ -651,7 +704,7 @@ def work_order_material_cockpit(conn, work_id, sku_equivalences=None):
         )
         sku = erp_stock_closure.code(row.get("sku_codigo"))
         if not sku and row.get("sku_id"):
-            sku_row = next((item for item in sku_rows if item["id"] == row["sku_id"]), None)
+            sku_row = sku_by_id.get(row["sku_id"])
             sku = erp_stock_closure.code(sku_row.get("sku") if sku_row else "")
         if not sku or pending <= 0:
             continue
@@ -837,8 +890,9 @@ def material_shortage_report(conn):
     rows = []
     chassis = []
     incomplete = {}
+    shared = {}
     for order in orders:
-        cockpit = work_order_material_cockpit(conn, order["work_order_id"])
+        cockpit = work_order_material_cockpit(conn, order["work_order_id"], shared=shared)
         sequence = cockpit.get("reserva_sequencia") or {}
         for missing_order in sequence.get("ordens_sem_composicao") or []:
             key = str(missing_order.get("work_order_id") or missing_order.get("numero_os") or "")
