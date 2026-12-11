@@ -3521,10 +3521,50 @@ async def erp_internal_work_order_detail(work_id: str, request: Request):
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
 
+@app.post("/api/erp/internal/quality-auth")
+def erp_quality_auth(request: Request, data: dict = Body(...)):
+    expected = os.environ.get("ERP_QUALITY_AUTH_TOKEN", "").strip()
+    provided = request.headers.get("X-Quality-Auth-Token", "")
+    if not expected or not hmac.compare_digest(expected.encode(), provided.encode()):
+        return JSONResponse({"ok": False}, status_code=401)
+    username, password = data.get("username"), data.get("password")
+    if not isinstance(username, str) or not isinstance(password, str) or not (
+        0 < len(username) <= 128 and 0 < len(password) <= 256
+    ):
+        return JSONResponse({"ok": False}, status_code=401)
+    try:
+        user = authz.authenticate_shared_user(database.engine, username, password)
+    except RuntimeError:
+        return JSONResponse({"ok": False}, status_code=503)
+    if not user:
+        return JSONResponse({"ok": False}, status_code=401)
+    roles = set(user.roles)
+    role = next((name.lower() for name in ("ADMIN", "QUALIDADE", "ENGENHARIA") if name in roles), None)
+    if not role:
+        role = "patio" if user.username.casefold() == "marcos@ji" or "PATIO" in roles else "operador"
+    return JSONResponse({"ok": True, "id": user.id, "username": user.username, "role": role},
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/erp/internal/vehicle-entries")
 async def erp_internal_vehicle_entry(request: Request, data: dict = Body(...)):
     if not erp_feature_enabled(): return erp_disabled_response()
-    actor = erp_backend_actor(request)
+    quality_token = os.environ.get("ERP_QUALITY_ENTRY_TOKEN", "").strip()
+    supplied_quality_token = request.headers.get("X-Quality-Entry-Token", "").strip()
+    if supplied_quality_token:
+        if not quality_token or not hmac.compare_digest(quality_token.encode(), supplied_quality_token.encode()):
+            return JSONResponse({"ok": False, "error": "Token interno invalido."}, status_code=401)
+        reference = request.headers.get("Idempotency-Key", "")
+        if not re.fullmatch(r"qualidade:[a-f0-9]{32}", reference):
+            return JSONResponse({"ok": False, "error": "Identificador de triagem invalido."}, status_code=422)
+        data = {key: data[key] for key in (
+            "chassi", "data_chegada", "marca", "modelo", "versao", "modelo_veicular",
+            "tipo_preliminar", "cliente_nome", "avarias", "observacoes"
+        ) if key in data}
+        data.update(origem="QUALIDADE", idempotency_key=reference)
+        actor = "Qualidade"
+    else:
+        actor = erp_backend_actor(request)
     if not actor: return JSONResponse({"ok": False, "error": "Token interno invalido."}, status_code=401)
     try:
         data = dict(data)
