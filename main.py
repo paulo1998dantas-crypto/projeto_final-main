@@ -3580,6 +3580,32 @@ async def erp_internal_vehicle_entry(request: Request, data: dict = Body(...)):
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
 
+@app.post("/api/erp/internal/quality-exit/{entry_id}")
+def erp_quality_exit(entry_id: str, request: Request, data: dict = Body(...)):
+    if not erp_feature_enabled(): return erp_disabled_response()
+    expected = os.environ.get("ERP_QUALITY_EXIT_TOKEN", "").strip()
+    provided = request.headers.get("X-Quality-Exit-Token", "")
+    if not expected or not hmac.compare_digest(expected.encode(), provided.encode()):
+        return JSONResponse({"ok": False}, status_code=401)
+    item, status, when = data.get("item"), data.get("status"), data.get("event_at")
+    reason = data.get("reason", "")
+    if (not re.fullmatch(r"[0-9a-f]{32}", entry_id) or type(item) is not int or not 0 < item < 2**31
+            or not isinstance(status, str) or not isinstance(when, str) or len(when) > 40
+            or not isinstance(reason, str) or len(reason) > 400):
+        return JSONResponse({"ok": False, "error": "Dados da saída inválidos."}, status_code=422)
+    try:
+        event = datetime.datetime.fromisoformat(when)
+        if event.utcoffset() is None:
+            raise ValueError("Informe o horário da saída com fuso.")
+        canonical = f"{entry_id[:8]}-{entry_id[8:12]}-{entry_id[12:16]}-{entry_id[16:20]}-{entry_id[20:]}"
+        with database.engine.begin() as conn:
+            result = erp_service.close_quality_vehicle_exit(conn, canonical, item, status,
+                                                            "Qualidade", reason, event)
+        return {"ok": True, "status": result["status"]}
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+
+
 @app.put("/api/erp/internal/vehicle-entries/{entry_id}")
 async def erp_internal_update_vehicle_entry(entry_id: str, request: Request, data: dict = Body(...)):
     if not erp_feature_enabled(): return erp_disabled_response()

@@ -5476,6 +5476,42 @@ def finalize(conn, work_id, actor, delivered=False, notes='', target_status=None
     recalculate_work_order_sequences(conn, actor)
     return {"id": work_id, "status": status}
 
+def close_quality_vehicle_exit(conn, entry_id, item, status, actor, reason, event_at):
+    """Reutiliza as baixas do MES para uma única passagem, sem buscar por chassi."""
+    if status not in {"ENTREGUE", "RETIRADA"}:
+        raise ValueError("Selecione Entrega ou Retirada.")
+    if status == "RETIRADA" and not reason.strip():
+        raise ValueError("Informe o motivo da retirada.")
+    entry = _one(conn.execute(text("""
+        select status from erp_vehicle_entries where id=:entry and item_number=:item
+    """), {"entry": entry_id, "item": item}))
+    if not entry:
+        raise ValueError("Item não encontrado para esta passagem.")
+    work = _one(conn.execute(text("""
+        select id,status from erp_work_orders
+        where vehicle_entry_id=:entry and is_current=true for update
+    """), {"entry": entry_id}))
+    entry = _one(conn.execute(text("""
+        select status,data_chegada from erp_vehicle_entries
+        where id=:entry and item_number=:item for update
+    """), {"entry": entry_id, "item": item}))
+    if not entry:
+        raise ValueError("Item não encontrado para esta passagem.")
+    arrival = entry["data_chegada"]
+    if arrival is None or event_at < (arrival.replace(tzinfo=event_at.tzinfo) if arrival.tzinfo is None else arrival):
+        raise ValueError("A saída não pode ser anterior à entrada.")
+    current = work["status"] if work else entry["status"]
+    if current == status and entry["status"] == status:
+        return {"status": status, "replayed": True}
+    if {current, entry["status"]} & {"ENTREGUE", "RETIRADA", "CANCELADA", "ARQUIVADA"}:
+        raise ValueError("O Item já possui um encerramento diferente. Confira no MES.")
+    if status == "ENTREGUE" and (not work or current != "FINALIZADA"):
+        raise ValueError("A entrega exige uma O.S. finalizada no MES.")
+    if work:
+        return finalize(conn, work["id"], actor, notes=reason, target_status=status, event_at=event_at)
+    return withdraw_vehicle_entry(conn, entry_id, actor, reason, event_at)
+
+
 def technical_close_work_order(
     conn, work_id, actor, reason="", *, actor_user_id=None,
     confirm_negative_stock=False, confirmation_token=None,
