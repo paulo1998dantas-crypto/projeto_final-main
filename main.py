@@ -3523,6 +3523,7 @@ async def erp_internal_work_order_detail(work_id: str, request: Request):
 
 @app.post("/api/erp/internal/quality-auth")
 def erp_quality_auth(request: Request, data: dict = Body(...)):
+    if not erp_feature_enabled(): return erp_disabled_response()
     expected = os.environ.get("ERP_QUALITY_AUTH_TOKEN", "").strip()
     provided = request.headers.get("X-Quality-Auth-Token", "")
     if not expected or not hmac.compare_digest(expected.encode(), provided.encode()):
@@ -3538,10 +3539,9 @@ def erp_quality_auth(request: Request, data: dict = Body(...)):
         return JSONResponse({"ok": False}, status_code=503)
     if not user:
         return JSONResponse({"ok": False}, status_code=401)
-    roles = set(user.roles)
-    role = next((name.lower() for name in ("ADMIN", "QUALIDADE", "ENGENHARIA") if name in roles), None)
+    role = authz.quality_role(user.roles)
     if not role:
-        role = "patio" if user.username.casefold() == "marcos@ji" or "PATIO" in roles else "operador"
+        return JSONResponse({"ok": False}, status_code=403)
     return JSONResponse({"ok": True, "id": user.id, "username": user.username, "role": role},
                         headers={"Cache-Control": "no-store"})
 

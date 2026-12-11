@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from unittest.mock import patch
 
 import erp_service as service
+from authz import quality_role
 from test_mes_vehicle_entry_deletion import FakeResult
 
 
@@ -23,6 +24,14 @@ class Connection:
 
 
 class QualityExitTests(unittest.TestCase):
+    def test_quality_access_comes_only_from_active_erp_roles(self):
+        self.assertEqual(quality_role({"OPERADOR", "APONTAMENTO"}), "operador")
+        self.assertEqual(quality_role({"OPERADOR", "APONTAMENTO", "PATIO"}), "patio")
+        self.assertEqual(quality_role({"PATIO", "QUALIDADE"}), "qualidade")
+        self.assertEqual(quality_role({"ENGENHARIA"}), "engenharia")
+        self.assertEqual(quality_role({"ADM"}), "admin")
+        self.assertIsNone(quality_role(set()))
+
     def run_exit(self, conn, status, item=4321):
         return service.close_quality_vehicle_exit(conn, 'passage-a', item, status, 'Qualidade', 'Motivo', conn.event)
 

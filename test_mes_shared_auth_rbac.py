@@ -193,7 +193,12 @@ class MesSharedAuthRbacTests(unittest.TestCase):
             with self.subTest(path=getattr(route, "path", ""), endpoint=endpoint.__name__):
                 if str(getattr(route, "path", "")).startswith("/api/erp/internal/"):
                     self.assertIn("erp_feature_enabled()", source)
-                    self.assertIn("erp_backend_actor(request)", source)
+                    if endpoint in {main.erp_quality_auth, main.erp_quality_exit}:
+                        token = "AUTH" if endpoint is main.erp_quality_auth else "EXIT"
+                        self.assertIn(f"ERP_QUALITY_{token}_TOKEN", source)
+                        self.assertIn("not expected or not hmac.compare_digest", source)
+                    else:
+                        self.assertIn("erp_backend_actor(request)", source)
                 else:
                     self.assertIn("require_login(request, db)", source)
                     self.assertIn("has_permission(", source)

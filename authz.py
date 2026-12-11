@@ -115,6 +115,15 @@ def normalize_role(value):
     return "ADMIN" if role == "ADM" else role
 
 
+def quality_role(roles):
+    """Projetar os perfis ativos do ERP para as permissões da Qualidade."""
+    role_set = {normalize_role(role) for role in roles} - {""}
+    for role in ("ADMIN", "QUALIDADE", "ENGENHARIA", "PATIO"):
+        if role in role_set:
+            return role.lower()
+    return "operador" if role_set else None
+
+
 @dataclass(frozen=True)
 class Principal:
     id: int
